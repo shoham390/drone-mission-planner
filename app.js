@@ -849,6 +849,56 @@ $('autoload').onchange = () => { autoLoadDay(+$('autoload').value); $('autoload'
 $('autoloadtoday').onclick = () => autoLoadDay(0);
 $('autoloadtmrw').onclick = () => autoLoadDay(1);
 
+// Drive sync: the day's archive folder is the source of truth for its zones — the
+// nightly task and the polygon cutter (cut / merge / vertex edits) both write there.
+// When anything in it is newer than the saved mission, rebuild the mission from the
+// folder, same as pressing 📅. Runs after a dated mission loads and whenever the app
+// comes back to the foreground, so a cut made elsewhere shows up without a tap.
+let syncing = false;
+async function syncFromArchive() {
+  const day = $('mname').value.trim();
+  const id = localStorage.getItem(LAST_KEY);
+  if (syncing || !accessToken || !/^\d{4}-\d{2}-\d{2}$/.test(day) || !id) return;
+  syncing = true;
+  try {
+    const q = async (query, fields) => {
+      const r = await driveFetch('https://www.googleapis.com/drive/v3/files?pageSize=200'
+        + `&q=${encodeURIComponent(query)}&fields=${encodeURIComponent(fields)}`);
+      return r.ok ? (await r.json()).files || [] : null;
+    };
+    const meta = await driveFetch(`https://www.googleapis.com/drive/v3/files/${id}?fields=name,modifiedTime`);
+    if (!meta.ok) return;
+    const m = await meta.json();
+    if (m.name !== `${day}.mission.json`) return; // only the day's own mission follows the folder
+    const src = await q(`name='${SOURCE_FOLDER}' and mimeType='application/vnd.google-apps.folder' and trashed=false`, 'files(id)');
+    if (!src?.length) return;
+    const dayFolders = await q(`name='${day}' and '${src[0].id}' in parents and `
+      + "mimeType='application/vnd.google-apps.folder' and trashed=false", 'files(id,createdTime)');
+    if (!dayFolders?.length) return; // pruned after 7 days — keep the saved mission as is
+    const folder = dayFolders.sort((a, b) => b.createdTime.localeCompare(a.createdTime))[0];
+    const files = await q(`'${folder.id}' in parents and trashed=false`, 'files(name,modifiedTime,createdTime)');
+    const newest = (files || []).filter((f) => /\.(km[lz]|txt)$/i.test(f.name))
+      .reduce((t, f) => [t, f.createdTime, f.modifiedTime].sort().pop(), '');
+    if (!newest || newest <= m.modifiedTime) return;
+    const offset = Math.round((new Date(`${day}T12:00`) - new Date(`${new Date().toLocaleDateString('en-CA')}T12:00`)) / 864e5);
+    await autoLoadDay(offset); // rebuilds + auto-saves, so the mission is newer again
+    note(`${day} updated from Drive`);
+  } catch { /* best effort — the saved mission stays on the map */ }
+  finally { syncing = false; }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncFromArchive(); });
+function note(text) {
+  let el = document.getElementById('syncnote');
+  if (!el) {
+    el = document.createElement('div'); el.id = 'syncnote';
+    el.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);bottom:calc(16px + env(safe-area-inset-bottom,0px));'
+      + 'background:rgba(20,24,28,.92);color:#fff;padding:8px 14px;border-radius:8px;font:14px system-ui;z-index:9999;pointer-events:none';
+    document.body.appendChild(el);
+  }
+  el.textContent = text; el.style.display = 'block';
+  clearTimeout(note.t); note.t = setTimeout(() => (el.style.display = 'none'), 3500);
+}
+
 async function loadMission(id, name) {
   const r = await driveFetch(`https://www.googleapis.com/drive/v3/files/${id}?alt=media`);
   if (!r.ok) return alert("Couldn't load that mission — try again."); // never a silent no-op
@@ -864,6 +914,7 @@ async function loadMission(id, name) {
   const flights = Object.fromEntries((doc.zones || []).filter((z) => z.flight).map((z) => [z.name, z.flight]));
   for (const z of zones) if (flights[z.name]) localStorage.setItem(`flight:${$('mname').value}::${z.name}`, flights[z.name]);
   refreshFlight();
+  syncFromArchive(); // the day's Drive folder may have changed since this was saved
 }
 
 // ---- driving mode (mobile): frameless overlay, iOS-style drum picker ----
