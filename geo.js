@@ -130,3 +130,56 @@ export function featureName(props, fallback) {
   if (labelish) return labelish[1].trim();
   return fallback;                                          // generic + nothing better -> filename
 }
+
+// ---- GCP ears: a strip stretched from a polygon out to a control point ----
+// Everything works in a flat metric frame centred on the point — exact enough at ear scale.
+const M_LAT = (Math.PI / 180) * R * 1000; // metres per degree of latitude
+const toXY = ([x0, y0]) => {
+  const mx = M_LAT * Math.cos((y0 * Math.PI) / 180);
+  return { xy: ([x, y]) => [(x - x0) * mx, (y - y0) * M_LAT], ll: ([x, y]) => [x / mx + x0, y / M_LAT + y0] };
+};
+// closest point to p on segment ab
+const closest = (p, a, b) => {
+  const dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy;
+  const t = l2 ? Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2)) : 0;
+  return [a[0] + t * dx, a[1] + t * dy];
+};
+
+// Where pt sits relative to a ring: metres to the boundary, nearest boundary point, inside?
+export function ringDist(ring, pt) {
+  const { xy } = toXY(pt), r = ring.map(xy);
+  let d = Infinity, q = null, inside = false;
+  for (let i = 0; i < r.length; i++) {
+    const a = r[i], b = r[(i + 1) % r.length], c = closest([0, 0], a, b), h = Math.hypot(...c);
+    if (h < d) { d = h; q = c; }
+    if ((a[1] > 0) !== (b[1] > 0) && a[0] - (a[1] * (b[0] - a[0])) / (b[1] - a[1]) > 0) inside = !inside;
+  }
+  return { d, q, inside };
+}
+
+// Ear ring [[lng,lat], ...] (closed) covering pt with `m` metres on each side and beyond it,
+// reaching 5 m into the polygon so the two always merge. null = pt already has that cover.
+export function earRing(ring, pt, m) {
+  const { d, q, inside } = ringDist(ring, pt);
+  if (inside && d >= m) return null;
+  const s = inside ? 1 : -1; // unit vector pointing out of the polygon, through pt
+  const [ux, uy] = d > 0.01 ? [(s * q[0]) / d, (s * q[1]) / d] : [1, 0];
+  const back = inside ? -m : -Math.max(d + 5, m); // full cover on the near side too
+  const { ll } = toXY(pt);
+  const at = (along, side) => ll([ux * along - uy * side, uy * along + ux * side]);
+  return [at(back, -m), at(m, -m), at(m, m), at(back, m), at(back, -m)];
+}
+
+// Smallest distance in metres between an ear and a line (a power line); 0 if they cross.
+export function ringLineDist(ring, line) {
+  const { xy } = toXY(ring[0]), r = ring.map(xy), l = line.map(xy);
+  const side = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  let best = Infinity;
+  const pd = (p, a, b) => { const c = closest(p, a, b); return Math.hypot(p[0] - c[0], p[1] - c[1]); };
+  for (let i = 1; i < r.length; i++) for (let j = 1; j < l.length; j++) {
+    const a = r[i - 1], b = r[i], c = l[j - 1], e = l[j];
+    if (side(a, b, c) * side(a, b, e) < 0 && side(c, e, a) * side(c, e, b) < 0) return 0;
+    best = Math.min(best, pd(a, c, e), pd(b, c, e), pd(c, a, b), pd(e, a, b));
+  }
+  return best;
+}

@@ -6,3 +6,6 @@ scripts/pending/
 scripts/done/
 scripts/*.log
 __pycache__/
+# client mission files never belong in this public repo
+*.kmz
+*.kml
