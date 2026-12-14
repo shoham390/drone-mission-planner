@@ -84,22 +84,3 @@ assert.equal(esc('<img src=x onerror=alert(1)>'), '&lt;img src=x onerror=alert(1
 assert.equal(esc(`a"b'c&d`), 'a&quot;b&#39;c&amp;d');
 assert.ok(zoneKml('<b>&</b>', [[1, 2]]).includes('<name>&lt;b&gt;&amp;&lt;/b&gt;</name>')); // and inside the KML
 console.log('esc ok');
-
-// GCP ears: strip reaches from the polygon past the point, and power lines are measured
-import { ringDist, earRing, ringLineDist } from './geo.js';
-{
-  const mLat = 111194.93, lat = 31.86, mLng = mLat * Math.cos((lat * Math.PI) / 180);
-  const P = (x, y) => [34.72 + x / mLng, lat + y / mLat]; // metres → lng,lat
-  const sq = [P(0, 0), P(40, 0), P(40, 200), P(0, 200), P(0, 0)];
-  const near = (a, b) => assert.ok(Math.abs(a - b) < 0.1, `${a} != ${b}`);
-  const out = ringDist(sq, P(70, 100)); near(out.d, 30); assert.equal(out.inside, false);
-  const inn = ringDist(sq, P(30, 100)); near(inn.d, 10); assert.equal(inn.inside, true);
-  assert.equal(earRing(sq, P(20, 100), 15), null);              // already covered
-  const ear = earRing(sq, P(70, 100), 15);
-  near(Math.max(...ear.map((c) => (c[0] - 34.72) * mLng)), 85); // 15 m past the point
-  near(Math.min(...ear.map((c) => (c[0] - 34.72) * mLng)), 35); // 5 m inside the polygon
-  near(Math.max(...earRing(sq, P(30, 100), 15).map((c) => (c[0] - 34.72) * mLng)), 45); // inside, near the edge
-  near(ringLineDist(ear, [P(100, 0), P(100, 300)]), 15);
-  assert.equal(ringLineDist(ear, [P(60, 0), P(60, 300)]), 0);   // line crosses the ear
-}
-console.log('ears ok');

@@ -1,13 +1,11 @@
 import JSZip from 'https://cdn.jsdelivr.net/npm/jszip@3.10.1/+esm';
 import { kml } from 'https://cdn.jsdelivr.net/npm/@tmcw/togeojson@5.8.1/+esm';
-import polygonClipping from 'https://cdn.jsdelivr.net/npm/polygon-clipping@0.15.7/+esm';
 import maplibregl from 'https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/+esm';
 // Hebrew/Arabic labels render mirrored without this bidi plugin (lazy-loaded on first RTL glyph).
 maplibregl.setRTLTextPlugin('https://unpkg.com/@mapbox/mapbox-gl-rtl-text@0.2.3/mapbox-gl-rtl-text.min.js', true);
 // import geo.js with app.js's own ?v= cache-buster so it never serves stale
 const {
   centroid, polygonRings, polygonArea, orderByNearestNeighbor, mapsNavUrl, wazeNavUrl, zoneKml, mapsRouteUrl, decodeXml, featureName, haversine, esc,
-  ringDist, earRing, ringLineDist,
 } = await import('./geo.js' + new URL(import.meta.url).search);
 
 // ---- config: paste your OAuth client id from Google Cloud (see README) ----
@@ -19,9 +17,9 @@ const SCOPE = 'https://www.googleapis.com/auth/drive.file https://www.googleapis
 
 // ---- state ----
 let accessToken = null;
-let zones = []; // { id, name, lat, lng, center, base, feature } — base: ring as loaded; feature: base + GCP ears
-let refs = []; // the mission's non-polygon KML features (control points, power lines) — drawn, never planned
-let pins = []; // [{ name, lng, lat, gcp? }] — locations the user marked on this mission's map
+let zones = []; // { id, name, lat, lng, center, feature }
+let refs = []; // the mission's non-polygon KML features (control points, power lines) — reference only: drawn, never used
+let pins = []; // [{ name, lng, lat }] — points the user collected
 let numberMarkers = [];
 let focusedId = null; // zone the camera is zoomed to; tapping it again fits back
 
@@ -113,18 +111,24 @@ map.on('load', () => {
     paint: { 'fill-color': ['get', 'color'], 'fill-opacity': 0.18 } });
   map.addLayer({ id: 'zones-line', type: 'line', source: 'zones',
     paint: { 'line-color': ['get', 'color'], 'line-width': 2 } });
-  // reference layer: lines red, points in their KML pin colour, names once zoomed in
+  // reference layer: lines red, points in their KML pin colour, names once zoomed in.
+  // The user's own points sit above it in their own source, so hiding the reference leaves them.
   map.addSource('refs', { type: 'geojson', data: EMPTY_FC });
-  map.addLayer({ id: 'refs-line', type: 'line', source: 'refs', filter: ['==', ['geometry-type'], 'LineString'],
-    paint: { 'line-color': '#ff3b3b', 'line-width': 3 } });
-  map.addLayer({ id: 'refs-point', type: 'circle', source: 'refs', filter: ['==', ['geometry-type'], 'Point'],
-    paint: { 'circle-radius': ['interpolate', ['linear'], ['zoom'], 11, 3, 16, 7],
-      'circle-color': ['coalesce', ['get', 'icon-color'], '#ffffff'], 'circle-stroke-color': '#000', 'circle-stroke-width': 1.5 } });
-  for (const [type, placement] of [['LineString', 'line'], ['Point', 'point']])
-    map.addLayer({ id: `refs-label-${placement}`, type: 'symbol', source: 'refs', minzoom: 13, filter: ['==', ['geometry-type'], type],
-      layout: { 'symbol-placement': placement, 'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 12,
-        ...(type === 'Point' && { 'text-anchor': 'left', 'text-offset': [0.9, 0] }) },
-      paint: { 'text-color': '#fff', 'text-halo-color': '#000', 'text-halo-width': 1.5 } });
+  map.addSource('pins', { type: 'geojson', data: EMPTY_FC });
+  const text = { 'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 12 };
+  const halo = { 'text-color': '#fff', 'text-halo-color': '#000', 'text-halo-width': 1.5 };
+  const isLine = ['==', ['geometry-type'], 'LineString'], isPoint = ['==', ['geometry-type'], 'Point'];
+  map.addLayer({ id: 'refs-line', type: 'line', source: 'refs', filter: isLine, paint: { 'line-color': '#ff3b3b', 'line-width': 3 } });
+  map.addLayer({ id: 'refs-line-label', type: 'symbol', source: 'refs', minzoom: 13, filter: isLine,
+    layout: { ...text, 'symbol-placement': 'line' }, paint: halo });
+  for (const source of ['refs', 'pins']) {
+    map.addLayer({ id: `${source}-point`, type: 'circle', source, filter: isPoint,
+      paint: { 'circle-radius': ['interpolate', ['linear'], ['zoom'], 11, 3, 16, 7],
+        'circle-color': ['coalesce', ['get', 'icon-color'], '#ffffff'], 'circle-stroke-color': '#000', 'circle-stroke-width': 1.5 } });
+    map.addLayer({ id: `${source}-label`, type: 'symbol', source, minzoom: 13, filter: isPoint,
+      layout: { ...text, 'text-anchor': 'left', 'text-offset': [0.9, 0] }, paint: halo });
+  }
+  showRefs();
   // ROI: dashed line target→you. The distance chip is a DOM marker (see showDist),
   // not a symbol layer — symbols flicker/re-fade on every location update.
   map.addSource('roibox', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
@@ -144,12 +148,13 @@ document.addEventListener('touchstart', () => {}, { passive: true });
 // same aurora family, and stable colors across reloads.
 const ZONE_COLORS = ['#22e0e0', '#5aa0ff', '#37e08a', '#8c8cff', '#1fc7a0', '#4dc3ff'];
 function drawZones() {
-  applyEars();
   const src = map.getSource('zones');
   zones.forEach((z, i) => { z.feature.properties.color = ZONE_COLORS[i % ZONE_COLORS.length]; });
   if (src) src.setData({ type: 'FeatureCollection', features: zones.map((z) => z.feature) });
-  map.getSource('refs')?.setData({ type: 'FeatureCollection', features: [...refs, ...pins.map((p) => ({
-    type: 'Feature', properties: { name: p.name, 'icon-color': '#ffe600' }, geometry: { type: 'Point', coordinates: [p.lng, p.lat] } }))] });
+  map.getSource('refs')?.setData({ type: 'FeatureCollection', features: refs });
+  map.getSource('pins')?.setData({ type: 'FeatureCollection', features: pins.map((p) => ({
+    type: 'Feature', properties: { name: p.name, 'icon-color': '#ffe600' }, geometry: { type: 'Point', coordinates: [p.lng, p.lat] } })) });
+  $('listbtn').textContent = `List ${pins.length}`;
 }
 
 // click a polygon on the map: drum-select while driving, otherwise focus it so the
@@ -337,30 +342,36 @@ map.on('click', () => {
     if ($('roi').checked && userLoc) frameRoi(600); } // ROI line reverts to the selected polygon
 });
 document.addEventListener('click', (e) => { // Copy button in the coordinate popup
-  if (e.target.id === 'pinsave') return savePin();
+  if (e.target.id === 'pinsave') { const c = coordPin.getLngLat(); return addPin('P', c.lng, c.lat); }
   const btn = e.target.closest('.copybtn');
   if (!btn) return;
   navigator.clipboard?.writeText(btn.dataset.c);
   btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = 'Copy'; }, 1200);
 });
 
-// ---- saved points: the long-press pin's Save adds it to the mission's list ----
-// Written to localStorage on every change (no signal needed in the field), and into the
-// mission file whenever the mission is saved. ponytail: loading merges both by position,
-// so a point deleted on one device returns from another's copy until that mission is re-saved.
-const pinsKey = () => `pins:${$('mname').value}`;
-const storePins = () => localStorage.setItem(pinsKey(), JSON.stringify(pins));
-function loadPins(saved = []) {
-  const at = (p) => `${p.lng},${p.lat}`;
-  const local = JSON.parse(localStorage.getItem(pinsKey()) || '[]');
-  const have = new Set(local.map(at));
-  pins = [...local, ...saved.filter((p) => !have.has(at(p)))];
-  storePins();
+// ---- collected points: GCP (where you stand, or the map pin) and the long-press pin's Save ----
+// Each one is stored on the device the moment it is added — no name prompt to lose it in, no
+// signal needed. One list for the whole device, so switching or reloading a mission never hides
+// it. Saving a mission also puts a copy in Drive, used only on a device that has no list yet.
+const PINS_KEY = 'pins';
+const storePins = () => localStorage.setItem(PINS_KEY, JSON.stringify(pins));
+function readPins() {
+  // earlier versions kept a list per mission ("pins:<mission>") — fold those in once
+  const old = Object.keys(localStorage).filter((k) => k.startsWith('pins:'));
+  const all = [PINS_KEY, ...old].flatMap((k) => JSON.parse(localStorage.getItem(k) || '[]'));
+  pins = [...new Map(all.map((p) => [`${p.name},${p.lng},${p.lat}`, p])).values()];
+  if (!old.length) return;
+  if (pins.length) storePins();
+  old.forEach((k) => localStorage.removeItem(k));
 }
-// Resolves to the typed name, or '' when cancelled. A <dialog>, not prompt(): some embedded browsers have none.
-function askName(def, info = '') {
+function restorePins(saved) {
+  if (!saved?.length || localStorage.getItem(PINS_KEY) !== null) return;
+  pins = saved; storePins();
+}
+// Used by Rename. Resolves to the typed name, or '' when cancelled.
+// A <dialog>, not prompt(): some embedded browsers have none.
+function askName(def) {
   const d = $('namedlg');
-  $('nameinfo').textContent = info;
   $('nameinput').value = def;
   d.returnValue = ''; // a stale 'save' would turn Esc into a save
   d.showModal();
@@ -368,107 +379,70 @@ function askName(def, info = '') {
   return new Promise((res) => d.addEventListener('close', () =>
     res(d.returnValue === 'save' ? $('nameinput').value.trim() : ''), { once: true }));
 }
-async function savePin() {
-  let n = 1;
-  while (pins.some((p) => p.name === `P${n}`)) n++;
-  const { lng, lat } = coordPin.getLngLat();
-  const name = await askName(`P${n}`);
-  if (!name) return; // cancelled — the pin stays on the map
-  pins.push({ name, lng: +lng.toFixed(6), lat: +lat.toFixed(6) });
-  pinsChanged();
-  clearCoordPin();
+function addPin(prefix, lng, lat, how = '') {
+  // highest number + 1: a deleted point's number is never handed out again while later ones exist
+  const n = Math.max(0, ...pins.map((p) => +(p.name.match(new RegExp(`^${prefix} (\\d+)$`))?.[1] || 0))) + 1;
+  const p = { name: `${prefix} ${n}`, lng: +lng.toFixed(7), lat: +lat.toFixed(7) };
+  pins.push(p);
+  try { storePins(); } catch (e) { alert(`${p.name} was NOT saved on this device: ${e.message}`); }
+  navigator.storage?.persist?.(); // ask the browser not to evict the list
+  drawZones();
+  if (coordPin) clearCoordPin();
+  note(`${p.name} saved${how}`);
 }
 function clearCoordPin() {
   coordPin.remove(); coordPin = null; $('coordbox').style.display = 'none';
   if ($('roi').checked) drawRoiLine(); // the distance line goes back to the polygon
 }
-function pinsChanged() {
-  storePins(); drawZones();
-  if (!document.body.classList.contains('driving')) render(); // desktop list: area + KML link
-}
-
-// ---- GCP: mark a control point where you stand and stretch the polygon out to it ----
-const EAR_M = 15;      // cover around the point, metres
-const LINE_WARN = 30;  // flag an ear that comes this close to a line (power lines)
-// The polygon(s) a point belongs to: the nearest one, plus any copy of it (the same
-// polygon can arrive in two of the day's files, and both must stay identical).
-function earZones(p) {
-  const at = zones.map((z) => { const r = ringDist(z.base, [p.lng, p.lat]); return r.inside ? -r.d : r.d; });
-  const min = Math.min(...at);
-  return zones.filter((z, i) => at[i] <= min + 1);
-}
-function applyEars() {
-  for (const z of zones) z.feature.geometry.coordinates = [z.base];
-  for (const p of pins) if (p.gcp) for (const z of earZones(p)) {
-    const ear = earRing(z.base, [p.lng, p.lat], EAR_M);
-    if (ear) z.feature.geometry.coordinates = [polygonClipping.union(z.feature.geometry.coordinates, [ear])[0][0]];
-  }
-  numberMarkers.forEach((m, i) => {
-    if (zones[i]) m.getElement().querySelector('.area-tag').textContent = fmtArea(polygonArea(zones[i].feature.geometry.coordinates[0]));
-  });
-}
 // A long-press pin on the map wins over GPS, so a poor fix can be corrected by hand.
 async function addGcp() {
-  if (!zones.length) return note('Load a mission first');
-  let p, how;
-  if (coordPin) { const c = coordPin.getLngLat(); p = { lng: c.lng, lat: c.lat }; how = 'From the map pin'; }
-  else {
-    $('gcpbtn').disabled = $('gcpbar').disabled = true;
-    try {
-      const { coords } = await new Promise((ok, no) => navigator.geolocation.getCurrentPosition(ok, no,
-        { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 })); // a fresh fix, not the last one drawn
-      p = { lng: coords.longitude, lat: coords.latitude };
-      how = `${coords.accuracy > EAR_M ? '⚠️ ' : ''}GPS ±${Math.round(coords.accuracy)} m`;
-    } catch (e) { return note('No location — press and hold the map to place a pin, then press GCP', 7000); }
-    finally { $('gcpbtn').disabled = $('gcpbar').disabled = false; }
-  }
-  p = { lng: +p.lng.toFixed(7), lat: +p.lat.toFixed(7), gcp: true };
-  const [z] = earZones(p);
-  const info = [how];
-  const ear = earRing(z.base, [p.lng, p.lat], EAR_M); // always made, however far — the length is shown instead
-  info.push(ear ? `Ear from ${z.name}, point ${Math.round(ringDist(z.base, [p.lng, p.lat]).d)} m from its edge` : `Already covered by ${z.name}`);
-  const lines = refs.filter((f) => f.geometry.type === 'LineString');
-  if (ear && lines.length) {
-    const d = Math.min(...lines.map((f) => ringLineDist(ear, f.geometry.coordinates)));
-    info.push(`${d < LINE_WARN ? '⚠️ ' : ''}Power line ${Math.round(d)} m from the ear`);
-  }
-  // default name: the planned control point this one stands in for, if it isn't taken yet
-  const taken = new Set(pins.map((x) => x.name));
-  const km = (f) => haversine(p, { lng: f.geometry.coordinates[0], lat: f.geometry.coordinates[1] });
-  const plan = refs.filter((f) => f.geometry.type === 'Point' && /gcp/i.test(f.properties.name) && !taken.has(f.properties.name) && km(f) < 0.1)
-    .sort((a, b) => km(a) - km(b))[0];
-  let n = 1;
-  while (taken.has(`GCP ${n}`)) n++;
-  p.name = await askName(plan?.properties.name || `GCP ${n}`, info.join('\n'));
-  if (!p.name) return; // cancelled
-  pins.push(p);
-  pinsChanged();
-  if (coordPin) clearCoordPin();
+  if (coordPin) { const c = coordPin.getLngLat(); return addPin('GCP', c.lng, c.lat, ' · from the map pin'); }
+  $('gcpbtn').disabled = $('gcpbar').disabled = true;
+  try {
+    const { coords } = await new Promise((ok, no) => navigator.geolocation.getCurrentPosition(ok, no,
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 })); // a fresh fix, not the last one drawn
+    addPin('GCP', coords.longitude, coords.latitude, ` · ${coords.accuracy > 15 ? '⚠️ ' : ''}GPS ±${Math.round(coords.accuracy)} m`);
+  } catch (e) { note('Not saved: no location — press and hold the map to place a pin, then press GCP', 7000); }
+  finally { $('gcpbtn').disabled = $('gcpbar').disabled = false; }
 }
 $('gcpbtn').onclick = $('gcpbar').onclick = addGcp;
+
+// ---- reference layer (the file's own points + lines): show / hide, remembered ----
+function showRefs() {
+  for (const l of map.getStyle().layers) if (l.source === 'refs')
+    map.setLayoutProperty(l.id, 'visibility', $('refson').checked ? 'visible' : 'none');
+}
+$('refson').checked = localStorage.getItem('refs') !== 'off';
+$('refson').onchange = () => { localStorage.setItem('refs', $('refson').checked ? 'on' : 'off'); showRefs(); };
+
 function fillPins() {
   $('pinlist').innerHTML = pins.length ? '' : '<p class="empty">Press GCP where you stand, or press and hold the map, then Save.</p>';
   $('pincopy').disabled = !pins.length;
   $('pintitle').textContent = `Saved points (${pins.length})`;
-  for (const p of pins) {
+  for (const p of [...pins].reverse()) { // newest first
     const row = document.createElement('div');
     row.className = 'mission-row';
-    row.innerHTML = '<button class="pick"></button><button class="del" title="Delete point" aria-label="Delete point">🗑</button>';
+    row.innerHTML = '<button class="pick"></button><button class="ren" title="Rename point" aria-label="Rename point">✎</button>'
+      + '<button class="del" title="Delete point" aria-label="Delete point">🗑</button>';
     // <bdi dir=ltr>: after a Hebrew name, bidi would display lat/lng swapped
     row.querySelector('.pick').innerHTML = `${esc(p.name)}<br><bdi dir="ltr" class="coordtxt">${p.lat}, ${p.lng}</bdi>`;
     row.querySelector('.pick').onclick = () => {
       $('pindlg').close(); poiOff();
       map.flyTo({ center: [p.lng, p.lat], zoom: 17, essential: true });
     };
+    row.querySelector('.ren').onclick = async () => {
+      const name = await askName(p.name);
+      if (name) { p.name = name; storePins(); drawZones(); fillPins(); }
+    };
     row.querySelector('.del').onclick = () => {
       if (!confirm(`Delete "${p.name}"?`)) return;
       pins = pins.filter((x) => x !== p);
-      pinsChanged(); fillPins();
+      storePins(); drawZones(); fillPins();
     };
     $('pinlist').appendChild(row);
   }
 }
-$('pinsbtn').onclick = () => { fillPins(); $('pindlg').showModal(); };
+$('pinsbtn').onclick = $('listbtn').onclick = () => { fillPins(); $('pindlg').showModal(); };
 $('pinclose').onclick = () => $('pindlg').close();
 // Export: the phone's share sheet (WhatsApp, mail, copy…); plain copy where there is none.
 $('pincopy').onclick = async () => {
@@ -599,7 +573,7 @@ function addZonesFromGeoJSON(gj, fileLabel) {
   // when the placemark name is generic ("Polygon 1") or missing.
   // Skip rings identical to one already loaded — some files repeat the same
   // polygon twice (and re-uploading a file would otherwise double it).
-  const seenSig = new Set(zones.map((z) => ringSig(z.base)));
+  const seenSig = new Set(zones.map((z) => ringSig(z.feature.geometry.coordinates[0])));
   const items = [];
   const refSig = (f) => JSON.stringify(f.geometry.coordinates);
   const seenRef = new Set(refs.map(refSig));
@@ -627,7 +601,7 @@ function addZonesFromGeoJSON(gj, fileLabel) {
     const id = crypto.randomUUID();
     zones.push({
       id, name,
-      lat: center.lat, lng: center.lng, center, base: it.ring,
+      lat: center.lat, lng: center.lng, center,
       feature: { type: 'Feature', properties: { name, id }, geometry: { type: 'Polygon', coordinates: [it.ring] } },
     });
   }
@@ -714,7 +688,7 @@ $('clear').onclick = () => {
 };
 
 $('mname').value = new Date().toLocaleDateString('en-CA'); // today's date, YYYY-MM-DD
-loadPins();
+readPins();
 
 const MAPS_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="#ea4335" d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5z"/></svg>';
 const WAZE_ICON = '<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="#33ccff" d="M2 21l21-9L2 3v7l15 2-15 2z"/></svg>';
@@ -829,10 +803,7 @@ $('save').onclick = async () => {
   const name = ($('mname').value.trim() || 'mission') + '.mission.json';
   // flight settings ride along inside the mission so they sync via Drive to every device,
   // instead of living only in the localStorage of the browser that entered them.
-  const doc = { name, zones: zones.map((z, i) => ({ order: i + 1, name: z.name,
-    // the ring as loaded — ears are rebuilt from the saved pins, so deleting a pin still removes its ear
-    feature: { ...z.feature, geometry: { type: 'Polygon', coordinates: [z.base] } }, flight: localStorage.getItem(flightKey(z)) || '' })), refs, pins };
-  storePins(); // a save under a new name takes the points along
+  const doc = { name, zones: zones.map((z, i) => ({ order: i + 1, name: z.name, feature: z.feature, flight: localStorage.getItem(flightKey(z)) || '' })), refs, pins };
   // inline button feedback instead of a blocking alert — no "Drive"/filename chatter
   const btn = $('save'), label = btn.textContent;
   btn.disabled = true; btn.textContent = 'Saving…';
@@ -990,11 +961,11 @@ async function autoLoadDay(offset) {
     numberMarkers.forEach((m) => m.remove());
     zones = []; refs = []; numberMarkers = [];
     $('mname').value = day; // flight keys + the Save default follow the day
-    // points marked on another device live in the saved mission — take them before the auto-save below replaces it
+    // the saved mission may hold the only copy of the points — take it before the auto-save below replaces it
     const saved = await findByName(`${day}.mission.json`);
     const old = saved && await media(saved);
     if (old && !old.ok) throw new Error('could not read the saved points');
-    loadPins(old ? (await old.json()).pins : []);
+    restorePins(old && (await old.json()).pins);
     for (const f of kmls) {
       const r = await media(f.id);
       if (!r.ok) throw new Error(`${f.name}: download failed`);
@@ -1075,7 +1046,7 @@ async function loadMission(id, name) {
   const doc = await r.json();
   localStorage.setItem(LAST_KEY, id); // reopen this one on the next visit
   if (name) $('mname').value = name; // so Save overwrites the loaded mission by default
-  loadPins(doc.pins);
+  restorePins(doc.pins);
   numberMarkers.forEach((m) => m.remove());
   zones = []; refs = []; numberMarkers = [];
   addZonesFromGeoJSON({ features: [...doc.zones.map((z) => z.feature), ...(doc.refs || [])] }); // plans the route itself

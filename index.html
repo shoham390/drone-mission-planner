@@ -99,11 +99,14 @@
     .dlg-actions { display: flex; flex-direction: row-reverse; gap: 8px; }
     .dlg-actions button { flex: 1; }
     #loadlist, #pinlist { display: flex; flex-direction: column; gap: 8px; max-height: 46dvh; overflow-y: auto; }
-    #nameinfo:empty { display: none; }
     .dlg .empty { color: var(--muted); font-size: 13px; }
     .mission-row { display: flex; gap: 8px; }
     .mission-row .pick { flex: 1; min-width: 0; text-align: left; overflow: hidden;
       text-overflow: ellipsis; white-space: nowrap; }
+    #pindlg { width: min(94vw, 420px); padding: 16px; }
+    #pinlist { max-height: 60dvh; }
+    #pinlist .coordtxt { font-size: 12px; }
+    #pinlist .ren, #pinlist .del { flex: none; width: 42px; padding: 0; }
     .mission-row .del { flex: none; color: #ff9f97; }
     /* flight-settings panel, top-right of the map so it clears the zoom controls
        (top-left) and the tool bar / driving drum (bottom). Shown while Settings is on. */
@@ -190,7 +193,7 @@
       #map { flex: none; height: var(--maph, 56dvh); min-height: 0;
              transition: height .45s cubic-bezier(.22,.61,.36,1); } /* driving on/off slides the menu */
       .phonebtn { display: flex; }
-      #gcpbar { display: none; }                    /* phone has the big GCP button by Maps/Waze */
+      #gcpbar, #pinsbtn { display: none; }          /* phone has the big GCP + List buttons by Maps/Waze */
       #side {                                       /* panel = horizontal pager */
         width: 100%; flex: 1; height: auto; min-height: 0; padding: 0; gap: 0;
         flex-direction: row; overflow-x: auto; overflow-y: hidden;
@@ -229,8 +232,8 @@
     #drivepicker .opt .oi { width: 26px; height: 26px; flex: none; border-radius: 50%; background: var(--accent);
       color: #04070a; font-weight: 700; font-size: 13px; display: flex; align-items: center; justify-content: center; }
     #drivepicker .opt.cur .on { color: var(--accent); text-shadow: var(--glow), 0 0 4px #04222a, 0 0 4px #04222a; }
-    #drivenav { display: flex; gap: 10px; margin-top: 6px; }
-    #drivenav a, #gcpbtn { flex: 1; display: flex; align-items: center; justify-content: center; gap: 8px; padding: 10px;
+    #drivenav { display: flex; gap: 8px; margin-top: 6px; }
+    #drivenav a, #drivenav button { flex: 1; white-space: nowrap; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 10px 4px;
       border-radius: 12px; border: 1px solid var(--glass-hi); background: rgba(6,13,17,.5); color: var(--text);
       font-weight: 600; font-size: 14px; text-decoration: none; }
     #gcpbtn:disabled { opacity: .5; }
@@ -302,6 +305,8 @@
       <button id="fit" class="mapbtn" title="Fit all zones" aria-label="Fit all zones"><svg viewBox="0 0 24 24"><path d="M4 9V5.5A1.5 1.5 0 0 1 5.5 4H9M20 9V5.5A1.5 1.5 0 0 0 18.5 4H15M4 15v3.5A1.5 1.5 0 0 0 5.5 20H9M20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15"/><rect x="8.2" y="9.2" width="7.6" height="5.6" rx="1.2"/></svg></button>
       <input type="checkbox" id="roi" class="mb-cb" hidden />
       <label class="mapbtn" for="roi" title="POI — frame live location with the target" aria-label="POI"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></label>
+      <input type="checkbox" id="refson" class="mb-cb" hidden />
+      <label class="mapbtn" for="refson" title="Show / hide the reference layer (control points + power lines)" aria-label="Reference layer"><svg viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5z"/><path d="m3 12.5 9 5 9-5"/><path d="m3 17 9 5 9-5"/></svg></label>
       <button id="flightbtn" class="mapbtn" title="Flight settings" aria-label="Flight settings"><svg viewBox="0 0 24 24"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h7M15 18h5"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="13" cy="18" r="2"/></svg></button>
       <button id="pinsbtn" class="mapbtn" title="Saved points" aria-label="Saved points"><svg viewBox="0 0 24 24"><path d="M12 21s6.5-6.6 6.5-11.5a6.5 6.5 0 0 0-13 0C5.5 14.4 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.3"/></svg></button>
       <button id="gcpbar" class="mapbtn" title="Mark a control point at the map pin or my location" style="font-size:12px;font-weight:700">GCP</button>
@@ -311,6 +316,7 @@
       <div id="drivepickwrap"><div id="drivepicker"></div></div>
       <div id="drivenav">
         <button id="gcpbtn" title="Mark a control point where I stand">GCP</button>
+        <button id="listbtn" title="Saved points">List</button>
         <a id="drivemaps" target="_blank" rel="noopener"><svg viewBox="0 0 24 24"><path fill="#ea4335" d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5A2.5 2.5 0 1 1 12 6.5a2.5 2.5 0 0 1 0 5z"/></svg>Maps</a>
         <a id="drivewaze" target="_blank" rel="noopener"><svg viewBox="0 0 24 24"><path fill="#33ccff" d="M2 21l21-9L2 3v7l15 2-15 2z"/></svg>Waze</a>
       </div>
@@ -338,7 +344,6 @@
   <dialog id="namedlg" class="dlg">
     <form method="dialog">
       <h2>Point name</h2>
-      <div id="nameinfo" class="empty" style="white-space:pre-line"></div>
       <input id="nameinput" aria-label="Point name" autocomplete="off" />
       <div class="dlg-actions">
         <button value="save" class="primary">Save</button>
