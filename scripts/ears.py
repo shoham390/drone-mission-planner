@@ -5,7 +5,7 @@
 """
 Stretch mission polygons out to collected control points ("ears"), all in one go.
 
-    uv run scripts/ears.py points.txt out_dir a.kmz [b.kmz ...] [--cover 15]
+    uv run scripts/ears.py points.txt out_dir a.kmz [b.kmz ...] [--cover 8]
 
 points.txt is the app's List → Export text, one "lat, lng - name" per line. Every point
 belongs to its nearest polygon; a strip runs from that polygon to --cover metres past the
@@ -111,7 +111,7 @@ if __name__ == "__main__":
     ap.add_argument("points", type=pathlib.Path)
     ap.add_argument("out", type=pathlib.Path)
     ap.add_argument("files", nargs="+", type=pathlib.Path)
-    ap.add_argument("--cover", type=float, default=15)
+    ap.add_argument("--cover", type=float, default=8)
     a = ap.parse_args()
     polys = {}
     for f in a.files:

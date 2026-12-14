@@ -154,7 +154,7 @@ function drawZones() {
   map.getSource('refs')?.setData({ type: 'FeatureCollection', features: refs });
   map.getSource('pins')?.setData({ type: 'FeatureCollection', features: pins.map((p) => ({
     type: 'Feature', properties: { name: p.name, 'icon-color': '#ffe600' }, geometry: { type: 'Point', coordinates: [p.lng, p.lat] } })) });
-  $('listbtn').textContent = `List ${pins.length}`;
+  showBackup();
 }
 
 // click a polygon on the map: drum-select while driving, otherwise focus it so the
@@ -354,7 +354,55 @@ document.addEventListener('click', (e) => { // Copy button in the coordinate pop
 // signal needed. One list for the whole device, so switching or reloading a mission never hides
 // it. Saving a mission also puts a copy in Drive, used only on a device that has no list yet.
 const PINS_KEY = 'pins';
-const storePins = () => localStorage.setItem(PINS_KEY, JSON.stringify(pins));
+const storePins = () => {
+  try { localStorage.setItem(PINS_KEY, JSON.stringify(pins)); }
+  finally { backupPins(); } // a full phone must not stop the Drive copy
+};
+// coordinates first: after a Hebrew name, bidi would display lat/lng swapped
+const pinsText = () => pins.map((p) => `${p.lat}, ${p.lng} - ${p.name}`).join('\n');
+
+// Automatic Drive copy: "points <first backup time> <phone|computer>.txt" in the app's folder,
+// same text as Export. One file per list, so two devices (or a wiped phone starting over) never
+// overwrite each other. Runs on every change and retries every 30 s until Drive has the list.
+const BACKUP_KEY = 'pins_backup'; // { file, text, at } — text: what Drive holds
+const TOKEN_EXP = 'dmp_token_exp';
+const backup = () => JSON.parse(localStorage.getItem(BACKUP_KEY) || '{}');
+const isBackedUp = () => !pins.length || backup().text === pinsText();
+// checked up front: letting driveFetch hit a 401 here would pop Google's window up mid-work
+const tokenValid = () => !!accessToken && Date.now() < +sessionStorage.getItem(TOKEN_EXP);
+let backingUp = false;
+async function backupPins() {
+  showBackup();
+  // emptied list: leave the last copy in Drive and start a new file with the next point
+  if (!pins.length) return localStorage.removeItem(BACKUP_KEY);
+  if (backingUp || isBackedUp() || !tokenValid()) return;
+  backingUp = true;
+  const text = pinsText();
+  try {
+    const b = backup();
+    b.file ||= `points ${new Date().toLocaleString('sv').replace(/:/g, '-')} ${PHONE ? 'phone' : 'computer'}.txt`;
+    localStorage.setItem(BACKUP_KEY, JSON.stringify(b)); // name kept even if the upload's reply is lost
+    await driveUpload(b.file, 'text/plain', b64(text));
+    if (backup().file === b.file) localStorage.setItem(BACKUP_KEY, JSON.stringify({ file: b.file, text, at: Date.now() }));
+  } catch { /* no signal — the ⚠ stays and the timer tries again */ }
+  finally { backingUp = false; }
+  showBackup();
+  if (pins.length && pinsText() !== text) backupPins(); // changed while uploading
+}
+function showBackup() {
+  const ok = isBackedUp();
+  $('listbtn').textContent = `List ${pins.length}${pins.length ? (ok ? ' ✓' : ' ⚠') : ''}`;
+  $('pinbackup').hidden = !pins.length;
+  $('pinbackup').disabled = ok;
+  $('pinbackup').textContent = ok
+    ? `✓ Backed up to Drive ${new Date(backup().at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}`
+    : '⚠ Not in Drive yet, only on this device. Tap to back up';
+}
+setInterval(() => { if (!isBackedUp()) backupPins(); }, 30000);
+$('pinbackup').onclick = () => {
+  if (tokenValid()) return backupPins();
+  tokenClient?.requestAccessToken({ prompt: '' }); // from the tap itself, so the browser allows Google's window
+};
 function readPins() {
   // earlier versions kept a list per mission ("pins:<mission>") — fold those in once
   const old = Object.keys(localStorage).filter((k) => k.startsWith('pins:'));
@@ -446,7 +494,7 @@ $('pinsbtn').onclick = $('listbtn').onclick = () => { fillPins(); $('pindlg').sh
 $('pinclose').onclick = () => $('pindlg').close();
 // Export: the phone's share sheet (WhatsApp, mail, copy…); plain copy where there is none.
 $('pincopy').onclick = async () => {
-  const text = pins.map((p) => `${p.lat}, ${p.lng} - ${p.name}`).join('\n'); // coordinates first, same bidi reason
+  const text = pinsText();
   if (PHONE && navigator.share) return navigator.share({ text }).catch(() => {}); // dismissed the sheet
   await navigator.clipboard.writeText(text);
   $('pincopy').textContent = 'Copied'; setTimeout(() => { $('pincopy').textContent = 'Export'; }, 1200);
@@ -470,6 +518,7 @@ function enterApp() {
   map.resize(); // container sized after the gate hid
   $('save').disabled = false;
   refreshMissions(); // show the saved missions right away
+  backupPins(); // points collected while signed out or offline
   if (PHONE) setDriving(true); // phone has no menu — driving mode is the whole UI
 }
 function initAuth() {
@@ -479,14 +528,18 @@ function initAuth() {
     callback: (resp) => {
       accessToken = resp.access_token;
       sessionStorage.setItem(TOKEN_KEY, accessToken);
+      sessionStorage.setItem(TOKEN_EXP, Date.now() + (resp.expires_in - 60) * 1000);
       enterApp();
       tokenWaiter?.(); tokenWaiter = null;
     },
     // no session/consent to refresh silently — drop the dead token and put the gate
     // back up so the fix is obvious instead of Drive calls failing quietly forever.
+    // Not over a loaded mission: in the field that would hide the map and the GCP button.
     error_callback: () => {
       sessionStorage.removeItem(TOKEN_KEY); accessToken = null;
-      tokenWaiter?.(); tokenWaiter = null; $('gate').style.display = 'flex';
+      tokenWaiter?.(); tokenWaiter = null;
+      if (zones.length) note('Signed out of Drive: points stay on this device. List → back up', 7000);
+      else $('gate').style.display = 'flex';
     },
   });
 }
@@ -758,6 +811,7 @@ async function getFolderId() {
   const q = `name='${FOLDER_NAME}' and mimeType='application/vnd.google-apps.folder' and trashed=false`;
   const r = await driveFetch(
     `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id)`);
+  if (!r.ok) throw new Error('Drive lookup failed'); // else a hiccup would create a second folder
   const { files = [] } = await r.json();
   if (files[0]) return (folderId = files[0].id);
   const c = await driveFetch('https://www.googleapis.com/drive/v3/files', {
@@ -765,6 +819,7 @@ async function getFolderId() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: FOLDER_NAME, mimeType: 'application/vnd.google-apps.folder' }),
   });
+  if (!c.ok) throw new Error('Drive folder create failed');
   return (folderId = (await c.json()).id);
 }
 
@@ -776,6 +831,7 @@ async function findByName(name) {
   const q = `name='${name.replace(/'/g, "\\'")}' and '${await getFolderId()}' in parents and trashed=false`;
   const r = await driveFetch(
     `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=files(id)`);
+  if (!r.ok) throw new Error('Drive lookup failed'); // else a hiccup would create a duplicate file
   return (await r.json()).files?.[0]?.id;
 }
 async function driveUpload(name, mimeType, base64) {

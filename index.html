@@ -105,6 +105,8 @@
       text-overflow: ellipsis; white-space: nowrap; }
     #pindlg { width: min(94vw, 420px); padding: 16px; }
     #pinlist { max-height: 60dvh; }
+    #pinbackup { width: 100%; margin-top: 10px; font-size: 13px; }
+    #pinbackup:disabled { opacity: .8; }
     #pinlist .coordtxt { font-size: 12px; }
     #pinlist .ren, #pinlist .del { flex: none; width: 42px; padding: 0; }
     .mission-row .del { flex: none; color: #ff9f97; }
@@ -354,6 +356,7 @@
   <dialog id="pindlg" class="dlg">
     <h2 id="pintitle">Saved points</h2>
     <div id="pinlist"></div>
+    <button id="pinbackup" hidden></button>
     <div class="dlg-actions"><button id="pincopy" class="primary">Export</button><button id="pinclose">Close</button></div>
   </dialog>
 
