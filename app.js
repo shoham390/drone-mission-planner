@@ -18,6 +18,7 @@ const SCOPE = 'https://www.googleapis.com/auth/drive.file https://www.googleapis
 // ---- state ----
 let accessToken = null;
 let zones = []; // { id, name, lat, lng, center, feature }
+let refs = []; // the mission's non-polygon KML features (control points, power lines) — drawn, never planned
 let numberMarkers = [];
 let focusedId = null; // zone the camera is zoomed to; tapping it again fits back
 
@@ -109,6 +110,18 @@ map.on('load', () => {
     paint: { 'fill-color': ['get', 'color'], 'fill-opacity': 0.18 } });
   map.addLayer({ id: 'zones-line', type: 'line', source: 'zones',
     paint: { 'line-color': ['get', 'color'], 'line-width': 2 } });
+  // reference layer: lines red, points in their KML pin colour, names once zoomed in
+  map.addSource('refs', { type: 'geojson', data: EMPTY_FC });
+  map.addLayer({ id: 'refs-line', type: 'line', source: 'refs', filter: ['==', ['geometry-type'], 'LineString'],
+    paint: { 'line-color': '#ff3b3b', 'line-width': 3 } });
+  map.addLayer({ id: 'refs-point', type: 'circle', source: 'refs', filter: ['==', ['geometry-type'], 'Point'],
+    paint: { 'circle-radius': ['interpolate', ['linear'], ['zoom'], 11, 3, 16, 7],
+      'circle-color': ['coalesce', ['get', 'icon-color'], '#ffffff'], 'circle-stroke-color': '#000', 'circle-stroke-width': 1.5 } });
+  for (const [type, placement] of [['LineString', 'line'], ['Point', 'point']])
+    map.addLayer({ id: `refs-label-${placement}`, type: 'symbol', source: 'refs', minzoom: 13, filter: ['==', ['geometry-type'], type],
+      layout: { 'symbol-placement': placement, 'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 12,
+        ...(type === 'Point' && { 'text-anchor': 'left', 'text-offset': [0.9, 0] }) },
+      paint: { 'text-color': '#fff', 'text-halo-color': '#000', 'text-halo-width': 1.5 } });
   // ROI: dashed line target→you. The distance chip is a DOM marker (see showDist),
   // not a symbol layer — symbols flicker/re-fade on every location update.
   map.addSource('roibox', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
@@ -131,6 +144,7 @@ function drawZones() {
   const src = map.getSource('zones');
   zones.forEach((z, i) => { z.feature.properties.color = ZONE_COLORS[i % ZONE_COLORS.length]; });
   if (src) src.setData({ type: 'FeatureCollection', features: zones.map((z) => z.feature) });
+  map.getSource('refs')?.setData({ type: 'FeatureCollection', features: refs });
 }
 
 // click a polygon on the map: drum-select while driving, otherwise focus it so the
@@ -446,7 +460,13 @@ function addZonesFromGeoJSON(gj, fileLabel) {
   // polygon twice (and re-uploading a file would otherwise double it).
   const seenSig = new Set(zones.map((z) => ringSig(z.feature.geometry.coordinates[0])));
   const items = [];
+  const refSig = (f) => JSON.stringify(f.geometry.coordinates);
+  const seenRef = new Set(refs.map(refSig));
   for (const f of gj.features || []) {
+    if (/^(Point|LineString)$/.test(f.geometry?.type)) {
+      if (!seenRef.has(refSig(f))) { seenRef.add(refSig(f)); refs.push(f); }
+      continue;
+    }
     const base = featureName(f.properties, fileLabel || `Zone ${zones.length + items.length + 1}`);
     for (const ring of polygonRings(f.geometry)) {
       const sig = ringSig(ring);
@@ -479,11 +499,11 @@ function addZonesFromGeoJSON(gj, fileLabel) {
 $('files').onchange = async (e) => {
   for (const file of e.target.files) {
     try {
-      const before = zones.length;
+      const before = zones.length + refs.length;
       // filename (no extension, no bidi marks) is the label when polygons are generically named
       const label = file.name.replace(/\.(kml|kmz)$/i, '').replace(/[‎‏⁦-⁩]/g, '').trim();
       addZonesFromGeoJSON(await fileToGeoJSON(file), label);
-      if (zones.length === before) alert(`${file.name}: no polygons found`);
+      if (zones.length + refs.length === before) alert(`${file.name}: nothing new to draw`);
       else if (accessToken) await driveUploadBlob(file);
     } catch (err) {
       alert(`${file.name}: ${err.message}`);
@@ -545,7 +565,7 @@ $('flightset').oninput = () => {
 $('clear').onclick = () => {
   if (!zones.length || !confirm('Clear all zones from the map?')) return;
   numberMarkers.forEach((m) => m.remove());
-  zones = []; numberMarkers = []; focusedId = null;
+  zones = []; refs = []; numberMarkers = []; focusedId = null;
   drawZones();
   $('routelink').style.display = 'none';
   $('missions').selectedIndex = 0; // so re-picking the just-cleared mission fires change
@@ -667,7 +687,7 @@ $('save').onclick = async () => {
   const name = ($('mname').value.trim() || 'mission') + '.mission.json';
   // flight settings ride along inside the mission so they sync via Drive to every device,
   // instead of living only in the localStorage of the browser that entered them.
-  const doc = { name, zones: zones.map((z, i) => ({ order: i + 1, name: z.name, feature: z.feature, flight: localStorage.getItem(flightKey(z)) || '' })) };
+  const doc = { name, zones: zones.map((z, i) => ({ order: i + 1, name: z.name, feature: z.feature, flight: localStorage.getItem(flightKey(z)) || '' })), refs };
   // inline button feedback instead of a blocking alert — no "Drive"/filename chatter
   const btn = $('save'), label = btn.textContent;
   btn.disabled = true; btn.textContent = 'Saving…';
@@ -823,7 +843,7 @@ async function autoLoadDay(offset) {
     if (!kmls.length) return alert(`The "${day}" folder has no KML files.`);
     // start clean, like loading a saved mission
     numberMarkers.forEach((m) => m.remove());
-    zones = []; numberMarkers = [];
+    zones = []; refs = []; numberMarkers = [];
     $('mname').value = day; // flight keys + the Save default follow the day
     for (const f of kmls) {
       const r = await media(f.id);
@@ -906,8 +926,8 @@ async function loadMission(id, name) {
   localStorage.setItem(LAST_KEY, id); // reopen this one on the next visit
   if (name) $('mname').value = name; // so Save overwrites the loaded mission by default
   numberMarkers.forEach((m) => m.remove());
-  zones = []; numberMarkers = [];
-  addZonesFromGeoJSON({ features: doc.zones.map((z) => z.feature) }); // plans the route itself
+  zones = []; refs = []; numberMarkers = [];
+  addZonesFromGeoJSON({ features: [...doc.zones.map((z) => z.feature), ...(doc.refs || [])] }); // plans the route itself
   // restore per-zone flight settings baked into the mission (paired by zone name, so the
   // nearest-neighbor re-order on load can't mismatch them) into localStorage, where the
   // flight-settings box reads them — this is what makes them show on a fresh device.
